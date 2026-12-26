@@ -25,6 +25,123 @@ import type { AdminConfig, IraqSnapshot } from '../types';
 import { copyText, fmtCompact, fmtNum, labelResource } from '../lib/format';
 import { MinistryBanner, StatCard } from '../components/Atoms';
 
+import { callWarEraProcedure } from '../lib/wareraClient';
+
+// ---- تتبع التبرعات لخزينة العراق ----
+// بمعاملة التبرع: buyerId هو المتبرع، و sellerCountryId هي الدولة المستلمة.
+export function sumDonations(items: any[], since: number) {
+  const byUser = new Map<string, { id: string; total: number; count: number; last: string }>();
+  for (const t of items) {
+    if (t.sellerCountryId !== DONATION_COUNTRY || !t.buyerId || !(t.money > 0)) continue;
+    if (new Date(t.createdAt).getTime() < since) continue;
+    const d = byUser.get(t.buyerId) || { id: t.buyerId, total: 0, count: 0, last: t.createdAt };
+    d.total += t.money;
+    d.count += 1;
+    if (t.createdAt > d.last) d.last = t.createdAt;
+    byUser.set(t.buyerId, d);
+  }
+  return [...byUser.values()].sort((a, b) => b.total - a.total);
+}
+
+const DONATION_COUNTRY = '683ddd2c24b5a2e114af15c3';
+const MAX_PAGES = 30;
+
+function DonationsTab({ users, apiKey }: { users: any; apiKey?: string }) {
+  const [days, setDays] = React.useState(7);
+  const [items, setItems] = React.useState<any[]>([]);
+  const [names, setNames] = React.useState<Record<string, string>>({});
+  const [status, setStatus] = React.useState<'loading' | 'done' | 'error'>('loading');
+  const [partial, setPartial] = React.useState(false);
+  const [error, setError] = React.useState('');
+  const [reload, setReload] = React.useState(0);
+
+  React.useEffect(() => {
+    let stop = false;
+    (async () => {
+      setStatus('loading'); setItems([]); setPartial(false); setError('');
+      const since = days ? Date.now() - days * 86400000 : 0;
+      const all: any[] = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < MAX_PAGES; page++) {
+        const res = await callWarEraProcedure<any>('transaction.getPaginatedTransactions',
+          { countryId: DONATION_COUNTRY, transactionType: 'donation', limit: 100, ...(cursor ? { cursor } : {}) }, apiKey);
+        if (stop) return;
+        if (!res.ok) { setError(res.error || 'خطأ'); setStatus('error'); setItems([...all]); return; }
+        const batch = res.data?.items || [];
+        all.push(...batch);
+        setItems([...all]);
+        cursor = res.data?.nextCursor;
+        const oldest = batch.length ? new Date(batch[batch.length - 1].createdAt).getTime() : 0;
+        if (!cursor || !batch.length || oldest < since) break;
+        if (page === MAX_PAGES - 1) setPartial(true);
+      }
+      setStatus('done');
+    })();
+    return () => { stop = true; };
+  }, [days, apiKey, reload]);
+
+  const donors = React.useMemo(() => sumDonations(items, days ? Date.now() - days * 86400000 : 0), [items, days]);
+  const total = donors.reduce((a, d) => a + d.total, 0);
+  const ops = donors.reduce((a, d) => a + d.count, 0);
+
+  // جلب أسماء المتبرعين غير الموجودين باللقطة (أعلى 50)
+  React.useEffect(() => {
+    if (status === 'loading') return;
+    let stop = false;
+    (async () => {
+      for (const d of donors.slice(0, 50)) {
+        if (users[d.id] || names[d.id]) continue;
+        const res = await callWarEraProcedure<any>('user.getUserLite', { userId: d.id }, apiKey);
+        if (stop) return;
+        if (res.ok && res.data?.username) setNames((n) => ({ ...n, [d.id]: res.data.username }));
+      }
+    })();
+    return () => { stop = true; };
+  }, [status, donors]);
+
+  const num = (v: number) => v.toLocaleString('en-US', { maximumFractionDigits: 2 });
+
+  return (
+    <section>
+      <div className="tabs-bar">
+        {([[1, 'آخر 24 ساعة'], [7, 'أسبوع'], [30, 'شهر'], [0, 'الكل']] as [number, string][]).map(([v, label]) => (
+          <button key={v} type="button" className={`tab-btn ${days === v ? 'active' : ''}`} onClick={() => setDays(v)}>{label}</button>
+        ))}
+        <button type="button" className="tab-btn" disabled={status === 'loading'} onClick={() => setReload((r) => r + 1)}>تحديث</button>
+      </div>
+
+      <div className="kpi-strip">
+        <StatCard label="عدد المتبرعين" value={<span className="mono">{donors.length}</span>} sub={`${ops} عملية تبرع`} />
+        <StatCard label="مجموع التبرعات" value={<span className="mono" style={{ color: 'var(--gold-text)' }}>{num(total)}</span>} sub="عملة" />
+      </div>
+
+      {status === 'loading' && <p>جارٍ جلب التبرعات…</p>}
+      {status === 'error' && <p>تعذّر جلب التبرعات: {error}. حاول تضغط تحديث بعد دقيقة.</p>}
+      {partial && <p>تنبيه: انعرضت أحدث {items.length} عملية فقط، فالمجموع أقل من الحقيقي.</p>}
+      {status === 'done' && !donors.length && <p>ماكو تبرعات بهاي الفترة.</p>}
+
+      {donors.length > 0 && (
+        <div className="table-wrap">
+          <table className="data-table">
+            <thead><tr><th>#</th><th>المتبرع</th><th>الكمية</th><th>المرات</th><th>آخر تبرع</th></tr></thead>
+            <tbody>
+              {donors.map((d, i) => (
+                <tr key={d.id}>
+                  <td className="mono">{i + 1}</td>
+                  <td>{users[d.id]?.username || names[d.id] || d.id.slice(-6)}</td>
+                  <td className="mono">{num(d.total)}</td>
+                  <td className="mono">{d.count}</td>
+                  <td>{new Date(d.last).toLocaleDateString('ar-IQ')}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
+  );
+}
+
 interface EconomyPageProps {
   snap: IraqSnapshot;
   config: AdminConfig;
@@ -32,7 +149,7 @@ interface EconomyPageProps {
   onOpenAdmin: () => void;
 }
 
-type EconTab = 'market' | 'companies' | 'treasury' | 'army';
+type EconTab = 'market' | 'companies' | 'treasury' | 'army' | 'donations';
 const PIE_COLORS = ['#10b981', '#d4a238', '#0ea5e9', '#f59e0b', '#14b8a6'];
 
 export const EconomyPage: React.FC<EconomyPageProps> = ({
@@ -123,6 +240,9 @@ export const EconomyPage: React.FC<EconomyPageProps> = ({
         </button>
         <button type="button" className={`tab-btn ${tab === 'army' ? 'active' : ''}`} onClick={() => setTab('army')}>
           <ShieldCheck size={15} /> إنفاق الجيش ودعم الوحدات
+        </button>
+        <button type="button" className={`tab-btn ${tab === 'donations' ? 'active' : ''}`} onClick={() => setTab('donations')}>
+          💰 التبرعات
         </button>
       </div>
 
@@ -441,6 +561,8 @@ export const EconomyPage: React.FC<EconomyPageProps> = ({
           </section>
         </div>
       )}
+
+      {tab === 'donations' && <DonationsTab users={snap.users || {}} apiKey={config.wareraApiKey} />}
     </div>
   );
 };
